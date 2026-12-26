@@ -60,7 +60,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		    "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_airdrop_compat.dylib";
 +		static const char kAkdArg[] __attribute__((section("__DATA_CONST,__const"))) = "akd-compat";
 +		static const char kAkdPath[] __attribute__((section("__DATA_CONST,__const"))) =
-+		    "/usr/libexec/akd";
++		    "/System/Library/PrivateFrameworks/AuthKit.framework/Versions/A/Support/akd";
 +		static const char kAkdInsert[] __attribute__((section("__DATA_CONST,__const"))) =
 +		    "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_ids_compat.dylib";
 +		static const struct {
