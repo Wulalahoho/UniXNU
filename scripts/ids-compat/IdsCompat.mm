@@ -63,6 +63,9 @@ using KeychainDataFn = NSData *(*)(id, SEL);
 using BoolNoArgFn = BOOL (*)(id, SEL);
 using AnisetteHeadersCompletionBlock = void (^)(NSDictionary *headers);
 using AnisetteHeadersFn = void (*)(id, SEL, id, AnisetteHeadersCompletionBlock);
+using SetValueForHTTPHeaderFieldFn = void (*)(id, SEL, NSString *, NSString *);
+using SetAllHTTPHeaderFieldsFn = void (*)(id, SEL, NSDictionary *);
+using SetURLFn = void (*)(id, SEL, NSURL *);
 
 Class g_privCls = Nil;
 Class g_pubCls = Nil;
@@ -85,6 +88,9 @@ BoolNoArgFn g_origIdsBaseWantsBaaSigning = nullptr;
 BoolNoArgFn g_origInitValWantsBaaSigning = nullptr;
 AnisetteHeadersFn g_origAnisetteHeadersForRequest = nullptr;
 AnisetteHeadersFn g_origAnisetteHeadersWithSigningData = nullptr;
+SetValueForHTTPHeaderFieldFn g_origSetValueForHTTPHeaderField = nullptr;
+SetAllHTTPHeaderFieldsFn g_origSetAllHTTPHeaderFields = nullptr;
+SetURLFn g_origSetURL = nullptr;
 
 std::atomic<bool> g_hooksInstalled{false};
 std::atomic<bool> g_forceSoftwareFallback{false};
@@ -93,6 +99,7 @@ std::atomic<uint32_t> g_swKeysGenerated{0};
 std::atomic<uint32_t> g_swKeysImported{0};
 std::atomic<uint32_t> g_swKyberGenerated{0};
 std::atomic<uint32_t> g_baaSuppressedCount{0};
+std::atomic<uint32_t> g_gsaClientHeadersAdded{0};
 
 os_log_t compatLog(void) {
     static os_log_t log = nullptr;
@@ -596,6 +603,75 @@ NSDictionary *stripBaaHeaders(NSDictionary *headers) {
     return [filtered copy];
 }
 
+// Apple's GrandSlam servers began rejecting SRP init/complete requests without
+// a client identity on 2026-12-25 (-20970 / selected protocol key missing).
+// akd's native NSMutableURLRequest is decorated here before it reaches the
+// network. Values are the daemon's own Apple code-signing identity; no user
+// credentials or account data are read or logged.
+bool hasHTTPHeader(NSDictionary *headers, NSString *name) {
+    for (id key in headers) {
+        if ([key isKindOfClass:[NSString class]] && [static_cast<NSString *>(key) caseInsensitiveCompare:name] == NSOrderedSame) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isGSARequestURL(NSURL *url) {
+    NSString *host = [[url host] lowercaseString];
+    return host && ([host isEqualToString:@"gsa.apple.com"] || [host isEqualToString:@"gsas.apple.com"] ||
+                    [host isEqualToString:@"idmsa.apple.com"]);
+}
+
+void addGSAClientIdentityHeaders(NSMutableURLRequest *request) {
+    if (!request || !g_origSetValueForHTTPHeaderField || !isGSARequestURL([request URL])) {
+        return;
+    }
+    NSDictionary *headers = [request allHTTPHeaderFields];
+    uint32_t added = 0;
+    if (!hasHTTPHeader(headers, @"X-Apple-Client-App-Name")) {
+        g_origSetValueForHTTPHeaderField(request, @selector(setValue:forHTTPHeaderField:), @"akd",
+                                         @"X-Apple-Client-App-Name");
+        ++added;
+    }
+    if (!hasHTTPHeader(headers, @"X-Apple-I-Client-Bundle-Id")) {
+        g_origSetValueForHTTPHeaderField(request, @selector(setValue:forHTTPHeaderField:), @"com.apple.akd",
+                                         @"X-Apple-I-Client-Bundle-Id");
+        ++added;
+    }
+    if (added != 0) {
+        uint32_t total = g_gsaClientHeadersAdded.fetch_add(added, std::memory_order_relaxed) + added;
+        os_log_info(compatLog(), "added GSA client identity headers (total fields=%{public}u)", total);
+    }
+}
+
+void swizzled_setValueForHTTPHeaderField(id self, SEL _cmd, NSString *value, NSString *field) {
+    if (g_origSetValueForHTTPHeaderField) {
+        g_origSetValueForHTTPHeaderField(self, _cmd, value, field);
+    }
+    if ([self isKindOfClass:[NSMutableURLRequest class]]) {
+        addGSAClientIdentityHeaders(static_cast<NSMutableURLRequest *>(self));
+    }
+}
+
+void swizzled_setAllHTTPHeaderFields(id self, SEL _cmd, NSDictionary *headerFields) {
+    if (g_origSetAllHTTPHeaderFields) {
+        g_origSetAllHTTPHeaderFields(self, _cmd, headerFields);
+    }
+    if ([self isKindOfClass:[NSMutableURLRequest class]]) {
+        addGSAClientIdentityHeaders(static_cast<NSMutableURLRequest *>(self));
+    }
+}
+
+void swizzled_setURL(id self, SEL _cmd, NSURL *URL) {
+    if (g_origSetURL) {
+        g_origSetURL(self, _cmd, URL);
+    }
+    if ([self isKindOfClass:[NSMutableURLRequest class]]) {
+        addGSAClientIdentityHeaders(static_cast<NSMutableURLRequest *>(self));
+    }
+}
+
 void swizzled_anisetteHeadersForRequest(id self, SEL _cmd, id request, AnisetteHeadersCompletionBlock completion) {
     if (!g_origAnisetteHeadersForRequest) {
         if (completion) {
@@ -753,6 +829,32 @@ bool swizzleMethod(Class cls, SEL sel, Fn replacement, Fn *outOriginal) {
         *outOriginal = reinterpret_cast<Fn>(prev);
     }
     return prev != nullptr;
+}
+
+void installGSAClientIdentityHeaderHooks(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class requestCls = objc_getClass("NSMutableURLRequest");
+        if (!requestCls) {
+            os_log_error(compatLog(), "NSMutableURLRequest unavailable; GSA client header hooks not installed");
+            return;
+        }
+        bool installedAny = false;
+        if (swizzleMethod(requestCls, @selector(setValue:forHTTPHeaderField:), swizzled_setValueForHTTPHeaderField,
+                          &g_origSetValueForHTTPHeaderField)) {
+            installedAny = true;
+        }
+        if (swizzleMethod(requestCls, @selector(setAllHTTPHeaderFields:), swizzled_setAllHTTPHeaderFields,
+                          &g_origSetAllHTTPHeaderFields)) {
+            installedAny = true;
+        }
+        if (swizzleMethod(requestCls, @selector(setURL:), swizzled_setURL, &g_origSetURL)) {
+            installedAny = true;
+        }
+        if (installedAny) {
+            os_log_info(compatLog(), "installed GSA client identity header hooks");
+        }
+    });
 }
 
 void installBaaCompatHooks(void) {
@@ -923,6 +1025,25 @@ bool isIdentityServicesProcess(void) {
     return false;
 }
 
+bool isAkdProcess(void) {
+    CFBundleRef mainBundle = CFBundleGetMainBundle();
+    CFStringRef bundleID = mainBundle ? CFBundleGetIdentifier(mainBundle) : nullptr;
+    if (bundleID && CFEqual(bundleID, CFSTR("com.apple.akd"))) {
+        return true;
+    }
+    char pathBuf[1024];
+    uint32_t size = sizeof(pathBuf);
+    if (_NSGetExecutablePath(pathBuf, &size) == 0) {
+        static const char kSuffix[] = "/akd";
+        size_t len = strlen(pathBuf);
+        size_t slen = sizeof(kSuffix) - 1;
+        if (len >= slen && strcmp(pathBuf + len - slen, kSuffix) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void unixnu_ids_compat_entry(void) {
     const char *keepEnv = getenv("UNIXNU_IDS_COMPAT_KEEP_ENV");
     if (!keepEnv || strcmp(keepEnv, "1") != 0) {
@@ -940,9 +1061,14 @@ void unixnu_ids_compat_entry(void) {
     if (baaCompat && strcmp(baaCompat, "0") == 0) {
         g_baaCompatDisabled.store(true, std::memory_order_relaxed);
     }
+    if (isAkdProcess()) {
+        installGSAClientIdentityHeaderHooks();
+        return;
+    }
     if (!isIdentityServicesProcess()) {
         return;
     }
+    installGSAClientIdentityHeaderHooks();
     if (installIdsCompatHooks()) {
         scheduleCoreFpHelperProbe();
     }
